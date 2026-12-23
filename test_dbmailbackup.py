@@ -116,6 +116,41 @@ def test_too_big_for_email_is_not_attached(tmp_path):
     assert "PROBLEM" in text and "Nothing is attached" in text
 
 
+def test_databases_too_big_for_one_email_go_in_parts(tmp_path, monkeypatch):
+    """Real AI Dating, 2026-12-17: past 9 MB the daily email carried nothing at all, for a week."""
+    import os
+    f = settings(tmp_path)
+    for book in ("one", "two", "three"):
+        (tmp_path / "data" / "books" / book).mkdir(parents=True)
+        con = sqlite3.connect(tmp_path / "data" / "books" / book / "data.sqlite3")
+        con.execute("CREATE TABLE fact (raw BLOB)"); con.execute("INSERT INTO fact VALUES (?)", (os.urandom(300_000),))
+        con.commit(); con.close()
+    s = json.loads(f.read_text())
+    s["max-email-mb"] = 0.7
+    s["databases"].append({"file": "data/books/*/data.sqlite3"})
+    f.write_text(json.dumps(s))
+    sent, said = [], []
+    monkeypatch.setattr(m, "send_mail", lambda key, st, subject, text, att: sent.append((subject, att.name, att.read_bytes())))
+    assert m.send(f, brevo_key="k", say=said.append) == 0
+    assert len(sent) == 2 and "part 1 of 2" in sent[0][0] and "PROBLEM" not in sent[0][0]
+    for _, name, body in sent:
+        assert len(body) <= 700_000
+        (tmp_path / name).write_bytes(body)
+        assert m.restore(tmp_path / name, tmp_path / "back", "pw 1") == 0
+    assert sorted(p.name for p in (tmp_path / "back").glob("*.sqlite3")) == [
+        "app.sqlite3", "one-data.sqlite3", "three-data.sqlite3", "two-data.sqlite3"]     # every one, in one part or another
+    texts = []
+    monkeypatch.setattr(m, "send_mail", lambda key, st, subject, text, att: texts.append((text, att)))
+    assert m.send(f, brevo_key="k", say=said.append) == 0
+    assert len(texts) == 1 and texts[0][1] is None and "-1.zip, " in texts[0][0]          # no change: both parts named
+    # One database too big for any email is named, and the others still go.
+    s["max-email-mb"] = 0.2
+    f.write_text(json.dumps(s))
+    assert m.send(f, save_to=tmp_path / "out", say=said.append) == 1
+    text = next((tmp_path / "out").glob("*.txt")).read_text()
+    assert "PROBLEM" in text and "NOT in this backup" in text and "Attached: " in text
+
+
 def test_due_once_a_day_after_the_time(tmp_path):
     f = settings(tmp_path)
     at = lambda h, mi: dt.datetime(2026, 10, 26, h, mi, tzinfo=dt.timezone.utc)

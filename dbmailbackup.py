@@ -16,7 +16,7 @@ Or from a long-running server, which is how projects use it: call
 `start(settings_file, brevo_key=...)` once at startup.  A background thread
 then runs `daily` in a separate process every day at the settings'
 "send-at-utc" time (and at startup, when today's was missed because the
-server was down): the databases, then any new or changed files in the
+server was down): the databases, in as many emails as their size needs, then any new or changed files in the
 settings' "folders" (photos, say), in as many emails as their size needs.
 
 Only the standard library: it runs on any machine that has uv.  The Brevo
@@ -380,6 +380,8 @@ def send_mail(key: str, settings: dict, subject: str, text: str, attachment: pat
             r.read()
     except urllib.error.HTTPError as e:
         raise SystemExit(f"Brevo refused the email: {e.code} {e.read()[:300]!r}") from None
+    except OSError as e:                                  # no connection, or no answer in time
+        raise SystemExit(f"Brevo was not reached: {e}") from None
 
 
 def _pattern_label(pattern: str, path: pathlib.PurePath) -> str:
@@ -392,6 +394,28 @@ def _pattern_label(pattern: str, path: pathlib.PurePath) -> str:
 
 def _mb(n: int) -> str:
     return f"{n / 1e6:.1f} MB" if n >= 100_000 else f"{max(1, round(n / 1000))} KB"
+
+
+def _parts(files: list, limit: float) -> tuple[list[list], list[tuple], list[tuple]]:
+    """`files` in groups whose zip fits in an email, in as few as first fit gives and
+    all in one when they fit in one; the files too big to fit in any, with their size;
+    and those past two thirds of the way to that, the same."""
+    groups, too_big, near = [], [], []                             # each group: [its size, its files]
+    for f in files:
+        # what the file takes in a zip: its deflated bytes, its encryption header and its two entries
+        size = len(zlib.compress(f.read_bytes(), 9)) + 200 + 2 * len(f.name.encode())
+        if size > limit:
+            too_big.append((f, size))
+            continue
+        if size > limit * 2 / 3:
+            near.append((f, size))
+        group = next((g for g in groups if g[0] + size <= limit), None)
+        if group:
+            group[0] += size
+            group[1].append(f)
+        else:
+            groups.append([size, [f]])
+    return [g[1] for g in groups], too_big, near
 
 
 def send(settings_file: pathlib.Path, save_to: pathlib.Path | None = None, brevo_key: str | None = None,
@@ -452,8 +476,7 @@ def send(settings_file: pathlib.Path, save_to: pathlib.Path | None = None, brevo
             if bad or notes:
                 problems.append(f"{db.name}: restore test failed")
             files.append(out)
-        name = f"{''.join(c for c in project if c.isalnum()) or 'backup'}-{today}.zip"
-        zipped = tmp / name
+        stem = f"{''.join(c for c in project if c.isalnum()) or 'backup'}-{today}"
         # the databases' content, apart from the time each JSON file was made
         content = hashlib.sha256()
         for f in files:
@@ -468,55 +491,75 @@ def send(settings_file: pathlib.Path, save_to: pathlib.Path | None = None, brevo
         except ValueError:
             last = {}
         unchanged = bool(files) and not problems and not save_to and last.get("fingerprint") == fingerprint
-        if files:
-            write_zip(zipped, files, zip_password(settings))
-        size = zipped.stat().st_size if files else 0
-        too_big = size > limit
-        if too_big:
-            problems.append(f"the backup is {_mb(size)}, more than the {_mb(int(limit))} an email can carry")
-        elif size > limit * 2 / 3:
-            lines.append(f"Warning: the backup is {_mb(size)}, two thirds of the way to the "
-                         f"{_mb(int(limit))} an email can carry. Time to send only the changes.")
+        groups, too_big, near = _parts(files, limit)
+        lines.extend(f"Warning: {f.name} is {_mb(size)} zipped, and one database can be at most {_mb(int(limit))}. "
+                     "Past that it cannot be emailed." for f, size in near)
+        for f, size in too_big:
+            problems.append(f"{f.name} is {_mb(size)} zipped, more than the {_mb(int(limit))} an email can carry, "
+                            "so it is NOT in this backup")
+        parts = []                                        # (its zip, the files in it)
+        if not unchanged:
+            password = zip_password(settings) if groups else ""
+            for n, group in enumerate(groups, 1):
+                zipped = tmp / (f"{stem}-{n}.zip" if len(groups) > 1 else f"{stem}.zip")
+                write_zip(zipped, group, password)
+                parts.append((zipped, group))
+        names = ", ".join(z.name for z, _ in parts)
+        total = sum(z.stat().st_size for z, _ in parts)
         subject = (f"database backup - {project} {today}"
                    + (": PROBLEM, please read" if problems else ": no change" if unchanged else ""))
-        text = "\n".join([
-            f"No change since the backup sent {last.get('sent')}: the zip attached to that email "
-            f"({last.get('zip')}) is still the latest. Today's restore test passed as well.",
-            "",
-            *lines,
-        ]) if unchanged else "\n".join([
-            f"The {project} databases as of {today}.",
-            "",
-            *(["PROBLEMS:", *(f"  - {p}" for p in problems), ""] if problems else []),
-            *lines,
-            "",
-            (f"Attached: {name} ({_mb(size)}). Open it with a double-click and the backup password. "
-             "Inside is one .json file per database: plain text, every table and every row, readable in "
-             "a web browser or text editor." if files and not too_big else "Nothing is attached."),
-            "",
-            "Each day the file is checked by building a fresh database from it and comparing every "
-            "table, row by row, with the real one. To rebuild a database from it: "
-            "uv run dbmailbackup.py restore FILE.json OUT_FOLDER (github.com/freeideas/DbMailBackup).",
-        ])
+        how = ("Each day the file is checked by building a fresh database from it and comparing every "
+               "table, row by row, with the real one. To rebuild a database from it: "
+               "uv run dbmailbackup.py restore FILE.json OUT_FOLDER (github.com/freeideas/DbMailBackup).")
+        opens = ("Open it with a double-click and the backup password. Inside is one .json file per database: "
+                 "plain text, every table and every row, readable in a web browser or text editor.")
+        emails = []                                       # (subject, text, zip or None)
+        if unchanged:
+            emails.append((subject, "\n".join([
+                f"No change since the backup sent {last.get('sent')}: what was attached then "
+                f"({last.get('zip')}) is still the latest. Today's restore test passed as well.",
+                "",
+                *lines,
+            ]), None))
+        for n, (zipped, group) in enumerate(parts or ([] if unchanged else [(None, [])]), 1):
+            many = len(parts) > 1
+            emails.append((subject + (f" (part {n} of {len(parts)})" if many else ""), "\n".join([
+                f"The {project} databases as of {today}" + (f", part {n} of {len(parts)}: too big for one email, "
+                                                           "so each part holds some of them, whole." if many else "."),
+                "",
+                *(["PROBLEMS:", *(f"  - {p}" for p in problems), ""] if problems else []),
+                *(lines if n == 1 else ["The first part's email lists every database and its restore test."]),
+                "",
+                *(["In this part:", *(f"  {f.name}" for f in group), ""] if many else []),
+                (f"Attached: {zipped.name} ({_mb(zipped.stat().st_size)}). {opens}" if zipped else "Nothing is attached."),
+                "",
+                how,
+            ]), zipped))
         if save_to:
             save_to.mkdir(parents=True, exist_ok=True)
-            if files:
-                (save_to / name).write_bytes(zipped.read_bytes())
-            (save_to / f"{name}.txt").write_text(f"{subject}\n\n{text}\n", encoding="utf-8")
-            say(f"saved {save_to / name} and its email text; nothing sent")
+            for subject, text, zipped in emails:
+                if zipped:
+                    (save_to / zipped.name).write_bytes(zipped.read_bytes())
+                (save_to / f"{zipped.name if zipped else stem + '.zip'}.txt").write_text(f"{subject}\n\n{text}\n", encoding="utf-8")
+                say(text)
+            say(f"saved {names or 'the email text'} in {save_to}; nothing sent")
         else:
             key = brevo_key or creds_get(settings.get("brevo-key", "passwords/brevo-api-key"))
-            attach = files and not too_big and not unchanged
-            send_mail(key, settings, subject, text, zipped if attach else None)
-            if attach:
+            refused = []
+            for subject, text, zipped in emails:          # one part refused: the others still go
+                try:
+                    send_mail(key, settings, subject, text, zipped)
+                except SystemExit as e:
+                    refused.append(f"{zipped.name if zipped else 'the note'}: {e}")
+            if refused:
+                raise SystemExit(f"{len(refused)} of {len(emails)} emails not sent: {'; '.join(refused)}")
+            if parts and not too_big:                      # complete: tomorrow's may point back to it
                 last_file.write_text(json.dumps({
-                    "fingerprint": fingerprint, "zip": name,
+                    "fingerprint": fingerprint, "zip": names,
                     "sent": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")}), encoding="utf-8")
-            say((f"sent {name} ({_mb(size)})" if attach else "sent a no-change note" if unchanged
+            say((f"sent {names} ({_mb(total)})" if parts else "sent a no-change note" if unchanged
                  else "sent a note with nothing attached") + f" to {', '.join(settings['recipients'])}"
                 + (f"; problems: {'; '.join(problems)}" if problems else ""))
-        if save_to:
-            say(text)
     return 1 if problems else 0
 
 
