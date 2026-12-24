@@ -51,6 +51,7 @@ import zlib
 
 FORMAT = "sqlite-json-backup/1"
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
+RETRY_WAITS = (60, 300)   # seconds before each new try when Brevo is down or out of reach
 
 
 # --- the database as JSON ---------------------------------------------------------
@@ -375,13 +376,20 @@ def send_mail(key: str, settings: dict, subject: str, text: str, attachment: pat
                                   "content": base64.b64encode(attachment.read_bytes()).decode("ascii")}]
     req = urllib.request.Request(BREVO_URL, json.dumps(payload).encode(), {
         "api-key": key, "Content-Type": "application/json", "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            r.read()
-    except urllib.error.HTTPError as e:
-        raise SystemExit(f"Brevo refused the email: {e.code} {e.read()[:300]!r}") from None
-    except OSError as e:                                  # no connection, or no answer in time
-        raise SystemExit(f"Brevo was not reached: {e}") from None
+    for wait in (*RETRY_WAITS, None):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                r.read()
+            return
+        except urllib.error.HTTPError as e:
+            problem = f"Brevo refused the email: {e.code} {e.read()[:300]!r}"
+            if e.code < 500:                              # our fault: asking again changes nothing
+                raise SystemExit(problem) from None
+        except OSError as e:                              # no connection, or no answer in time
+            problem = f"Brevo was not reached: {e}"
+        if wait is None:
+            raise SystemExit(problem)
+        time.sleep(wait)
 
 
 def _pattern_label(pattern: str, path: pathlib.PurePath) -> str:
@@ -701,7 +709,8 @@ def due(settings_file: pathlib.Path, now: dt.datetime | None = None) -> bool:
 
 def daily(settings_file: pathlib.Path, brevo_key: str | None = None, say=print) -> int:
     """Whatever is due today: the databases, then the files.  Each counts as done for
-    the day once tried, so a failure is not retried every few minutes."""
+    the day once tried (each email up to three times when Brevo is down), so a failure is
+    not retried every few minutes."""
     code = 0
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     if due(settings_file):

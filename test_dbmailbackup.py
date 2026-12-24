@@ -9,6 +9,8 @@ import pathlib
 import sqlite3
 import zipfile
 
+import pytest
+
 import dbmailbackup as m
 
 SCHEMA = """
@@ -270,3 +272,37 @@ def test_the_zip_password_can_come_from_the_credential_store(monkeypatch):
     monkeypatch.setattr(m, "creds_get", lambda path: asked.append(path) or "from the store")
     assert m.zip_password({"zip-password": "in the file"}) == "in the file" and not asked
     assert m.zip_password({"zip-password-key": "passwords/x/zip"}) == "from the store" and asked == ["passwords/x/zip"]
+
+
+def test_brevo_down_for_a_moment_is_tried_again(monkeypatch):
+    import io
+    import urllib.error
+
+    tries, waits = [], []
+    monkeypatch.setattr(m.time, "sleep", waits.append)
+
+    def answer(codes):
+        def urlopen(req, timeout):
+            code = codes[len(tries)]
+            tries.append(code)
+            if code == 200:
+                return io.BytesIO(b"{}")
+            raise urllib.error.HTTPError(req.full_url, code, "no", {}, io.BytesIO(b"no"))
+        return urlopen
+
+    settings = {"from-email": "a@example.com", "recipients": ["b@example.com"]}
+    monkeypatch.setattr(m.urllib.request, "urlopen", answer([522, 200]))
+    m.send_mail("k", settings, "s", "t", None)
+    assert tries == [522, 200] and waits == [60]
+
+    tries.clear()
+    monkeypatch.setattr(m.urllib.request, "urlopen", answer([522, 522, 522]))
+    with pytest.raises(SystemExit, match="522"):
+        m.send_mail("k", settings, "s", "t", None)
+    assert len(tries) == 3
+
+    tries.clear()
+    monkeypatch.setattr(m.urllib.request, "urlopen", answer([400]))
+    with pytest.raises(SystemExit, match="400"):
+        m.send_mail("k", settings, "s", "t", None)
+    assert len(tries) == 1
