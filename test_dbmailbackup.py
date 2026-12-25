@@ -198,6 +198,53 @@ def test_daily_sends_once_a_day(tmp_path, monkeypatch):
     assert m.daily(f, brevo_key="k", say=lambda s: None) == 0 and len(sent) == 2
 
 
+def test_a_backup_cut_off_by_a_restart_starts_again(tmp_path, monkeypatch):
+    """Real AI Dating, 2026-12-24: a deploy restarted the server three minutes into the backup, and the day was already marked as done."""
+    f = settings(tmp_path)
+    s = json.loads(f.read_text())
+    s["send-at-utc"] = "00:00"
+    f.write_text(json.dumps(s))
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*a, **k):
+        raise Killed
+
+    real = m.send
+    monkeypatch.setattr(m, "send", killed)
+    with pytest.raises(Killed):
+        m.daily(f, brevo_key="k", say=lambda s: None)
+    assert m.due(f)
+    sent = []
+    monkeypatch.setattr(m, "send", real)
+    monkeypatch.setattr(m, "send_mail", lambda key, st, subject, text, att: sent.append(subject))
+    assert m.daily(f, brevo_key="k", say=lambda s: None) == 0 and len(sent) == 1 and not m.due(f)
+
+    m._state_file(f).unlink()                                        # cut off every time: not for ever
+    monkeypatch.setattr(m, "send", killed)
+    for _ in range(m.STARTS):
+        assert m.due(f)
+        with pytest.raises(Killed):
+            m.daily(f, brevo_key="k", say=lambda s: None)
+    assert not m.due(f)
+
+
+def test_a_backup_that_breaks_is_tried_once(tmp_path, monkeypatch):
+    f = settings(tmp_path)
+    s = json.loads(f.read_text())
+    s["send-at-utc"] = "00:00"
+    f.write_text(json.dumps(s))
+
+    def broken(*a, **k):
+        raise ValueError("no")
+
+    monkeypatch.setattr(m, "send", broken)
+    said = []
+    assert m.daily(f, brevo_key="k", say=said.append) == 1
+    assert said == ["database backup failed: ValueError: no"] and not m.due(f)
+
+
 def test_unchanged_databases_send_a_short_note(tmp_path, monkeypatch):
     f = settings(tmp_path)
     sent = []

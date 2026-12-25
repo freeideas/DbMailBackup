@@ -51,6 +51,7 @@ import zlib
 
 FORMAT = "sqlite-json-backup/1"
 BREVO_URL = "https://api.brevo.com/v3/smtp/email"
+STARTS = 3          # a day's database backup cut off before its end is started this many times at most
 RETRY_WAITS = (60, 300)   # seconds before each new try when Brevo is down or out of reach
 
 
@@ -697,29 +698,43 @@ def _state_file(settings_file: pathlib.Path) -> pathlib.Path:
     return first.with_name(first.name + ".backup-sent")
 
 
+def _starts(settings_file: pathlib.Path, day: str) -> int:
+    """How many times that day's backup was started and never came to an end ("<day> started <n>" in the state file)."""
+    state = _state_file(settings_file)
+    words = state.read_text().split() if state.is_file() else []
+    return int(words[2]) if len(words) == 3 and words[:2] == [day, "started"] and words[2].isdigit() else 0
+
+
 def due(settings_file: pathlib.Path, now: dt.datetime | None = None) -> bool:
-    """Today's send time (UTC) has passed and today's backup has not gone yet."""
+    """Today's send time (UTC) has passed and today's backup has not been tried to its end yet. One cut off (the
+    server was restarted while it ran) is due again, STARTS times at most."""
     settings = json.loads(settings_file.read_text(encoding="utf-8"))
     now = now or dt.datetime.now(dt.timezone.utc)
     hour, minute = (int(x) for x in str(settings.get("send-at-utc", "03:00")).split(":"))
     state = _state_file(settings_file)
     last = state.read_text().strip() if state.is_file() else ""
-    return now.time() >= dt.time(hour, minute) and last != now.date().isoformat()
+    today = now.date().isoformat()
+    return now.time() >= dt.time(hour, minute) and last != today and _starts(settings_file, today) < STARTS
 
 
 def daily(settings_file: pathlib.Path, brevo_key: str | None = None, say=print) -> int:
     """Whatever is due today: the databases, then the files.  Each counts as done for
     the day once tried (each email up to three times when Brevo is down), so a failure is
-    not retried every few minutes."""
+    not retried every few minutes.  A database backup cut off before its end has not been
+    tried: it starts again (a part that had already gone then goes twice)."""
     code = 0
     today = dt.datetime.now(dt.timezone.utc).date().isoformat()
     if due(settings_file):
-        _state_file(settings_file).write_text(today)
+        _state_file(settings_file).write_text(f"{today} started {_starts(settings_file, today) + 1}")
         try:
             code = max(code, send(settings_file, brevo_key=brevo_key, say=say))
         except SystemExit as e:                  # a refused email
             say(f"database backup failed: {e}")
             code = 1
+        except Exception as e:   # noqa: BLE001 - tried all the same; the files still go
+            say(f"database backup failed: {type(e).__name__}: {e}")
+            code = 1
+        _state_file(settings_file).write_text(today)
     if files_due(settings_file):
         state = _load_files_state(settings_file)
         state["day"] = today
